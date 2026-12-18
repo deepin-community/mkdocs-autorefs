@@ -1,13 +1,13 @@
-# Changes here will be overwritten by Copier
-_commit: 1.2.3
-_src_path: gh:pawamoy/copier-pdm
+# Changes here will be overwritten by Copier.
+_commit: 1.8.4
+_src_path: gh:pawamoy/copier-uv
 author_email: dev@pawamoy.fr
 author_fullname: Timothée Mazzucotelli
 author_username: pawamoy
 copyright_date: '2019'
 copyright_holder: Timothée Mazzucotelli
 copyright_holder_email: dev@pawamoy.fr
-copyright_license: ISC License
+copyright_license: ISC
 insiders: false
 project_description: Automatically link across pages in MkDocs.
 project_name: mkdocs-autorefs

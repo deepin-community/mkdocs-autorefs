@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from textwrap import dedent
-from typing import Mapping
+from typing import TYPE_CHECKING, Any
 
 import markdown
 import pytest
 
-from mkdocs_autorefs.plugin import AutorefsPlugin
-from mkdocs_autorefs.references import AutorefsExtension, fix_refs, relative_url
+from mkdocs_autorefs import AutorefsExtension, AutorefsHookInterface, AutorefsPlugin, fix_refs, relative_url
+from tests.helpers import create_page
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 @pytest.mark.parametrize(
@@ -43,12 +46,15 @@ def test_relative_url(current_url: str, to_url: str, href_url: str) -> None:
 
 
 def run_references_test(
-    url_map: dict[str, str],
+    url_map: Mapping[str, str],
     source: str,
     output: str,
-    unmapped: list[str] | None = None,
+    unmapped: list[tuple[str, AutorefsHookInterface.Context | None]] | None = None,
     from_url: str = "page.html",
-    extensions: Mapping = {},
+    extensions: Mapping[str, Mapping[str, Any]] | None = None,
+    title_map: Mapping[str, str] | None = None,
+    *,
+    strip_tags: bool = True,
 ) -> None:
     """Help running tests about references.
 
@@ -59,13 +65,15 @@ def run_references_test(
         unmapped: The expected unmapped list.
         from_url: The source page URL.
     """
+    extensions = extensions or {}
     md = markdown.Markdown(extensions=[AutorefsExtension(), *extensions], extension_configs=extensions)
     content = md.convert(source)
+    title_map = title_map or {}
 
-    def url_mapper(identifier: str) -> str:
-        return relative_url(from_url, url_map[identifier])
+    def url_mapper(identifier: str) -> tuple[str, str | None]:
+        return relative_url(from_url, url_map[identifier]), title_map.get(identifier, None)
 
-    actual_output, actual_unmapped = fix_refs(content, url_mapper)
+    actual_output, actual_unmapped = fix_refs(content, url_mapper, strip_title_tags=strip_tags)
     assert actual_output == output
     assert actual_unmapped == (unmapped or [])
 
@@ -146,11 +154,11 @@ def test_multiline_links() -> None:
 
 
 def test_no_reference_with_space() -> None:
-    """Check that references with spaces are not fixed."""
+    """Check that references with spaces are fixed."""
     run_references_test(
-        url_map={"Foo bar": "foo.html#Foo bar"},
+        url_map={"Foo bar": "foo.html#bar"},
         source="This [Foo bar][].",
-        output="<p>This [Foo bar][].</p>",
+        output='<p>This <a class="autorefs autorefs-internal" href="foo.html#bar">Foo bar</a>.</p>',
     )
 
 
@@ -169,7 +177,7 @@ def test_missing_reference() -> None:
         url_map={"NotFoo": "foo.html#NotFoo"},
         source="[Foo][]",
         output="<p>[Foo][]</p>",
-        unmapped=["Foo"],
+        unmapped=[("Foo", None)],
     )
 
 
@@ -178,8 +186,8 @@ def test_missing_reference_with_markdown_text() -> None:
     run_references_test(
         url_map={"NotFoo": "foo.html#NotFoo"},
         source="[`Foo`][Foo]",
-        output="<p>[<code>Foo</code>][Foo]</p>",
-        unmapped=["Foo"],
+        output="<p>[<code>Foo</code>][]</p>",
+        unmapped=[("Foo", None)],
     )
 
 
@@ -189,7 +197,7 @@ def test_missing_reference_with_markdown_id() -> None:
         url_map={"Foo": "foo.html#Foo", "NotFoo": "foo.html#NotFoo"},
         source="[Foo][*NotFoo*]",
         output="<p>[Foo][*NotFoo*]</p>",
-        unmapped=["*NotFoo*"],
+        unmapped=[("*NotFoo*", None)],
     )
 
 
@@ -198,64 +206,103 @@ def test_missing_reference_with_markdown_implicit() -> None:
     run_references_test(
         url_map={"Foo-bar": "foo.html#Foo-bar"},
         source="[*Foo-bar*][] and [`Foo`-bar][]",
-        output="<p>[<em>Foo-bar</em>][*Foo-bar*] and [<code>Foo</code>-bar][]</p>",
-        unmapped=["*Foo-bar*"],
+        output="<p>[<em>Foo-bar</em>][*Foo-bar*] and [<code>Foo</code>-bar][`Foo`-bar]</p>",
+        unmapped=[("*Foo-bar*", None), ("`Foo`-bar", None)],
     )
 
 
-def test_ignore_reference_with_special_char() -> None:
-    """Check that references are not considered if there is a space character inside."""
+def test_reference_with_markup() -> None:
+    """Check that references with markup are resolved (and need escaping to prevent rendering)."""
     run_references_test(
-        url_map={"a b": "foo.html#Foo"},
+        url_map={"*a b*": "foo.html#Foo"},
         source="This [*a b*][].",
-        output="<p>This [<em>a b</em>][].</p>",
+        output='<p>This <a class="autorefs autorefs-internal" href="foo.html#Foo"><em>a b</em></a>.</p>',
     )
+    run_references_test(
+        url_map={"*a/b*": "foo.html#Foo"},
+        source="This [`*a/b*`][].",
+        output='<p>This <a class="autorefs autorefs-internal" href="foo.html#Foo"><code>*a/b*</code></a>.</p>',
+    )
+
+
+# YORE: Bump 2: Remove block.
+def test_legacy_custom_required_reference() -> None:
+    """Check that external HTML-based references are expanded or reported missing."""
+    with pytest.warns(DeprecationWarning, match="`span` elements are deprecated"):
+        run_references_test(
+            url_map={"ok": "ok.html#ok"},
+            source="<span data-autorefs-identifier=bar>foo</span> <span data-autorefs-identifier=ok>ok</span>",
+            output='<p>[foo][bar] <a class="autorefs autorefs-internal" href="ok.html#ok">ok</a></p>',
+            unmapped=[("bar", None)],
+        )
 
 
 def test_custom_required_reference() -> None:
     """Check that external HTML-based references are expanded or reported missing."""
-    url_map = {"ok": "ok.html#ok"}
-    source = "<span data-autorefs-identifier=bar>foo</span> <span data-autorefs-identifier=ok>ok</span>"
-    output, unmapped = fix_refs(source, url_map.__getitem__)
-    assert output == '[foo][bar] <a class="autorefs autorefs-internal" href="ok.html#ok">ok</a>'
-    assert unmapped == ["bar"]
+    run_references_test(
+        url_map={"ok": "ok.html#ok"},
+        source="<autoref identifier=bar>foo</autoref> <autoref identifier=ok>ok</autoref>",
+        output='<p>[foo][bar] <a class="autorefs autorefs-internal" href="ok.html#ok">ok</a></p>',
+        unmapped=[("bar", None)],
+    )
+
+
+# YORE: Bump 2: Remove block.
+def test_legacy_custom_optional_reference() -> None:
+    """Check that optional HTML-based references are expanded and never reported missing."""
+    with pytest.warns(DeprecationWarning, match="`span` elements are deprecated"):
+        run_references_test(
+            url_map={"ok": "ok.html#ok"},
+            source='<span data-autorefs-optional="bar">foo</span> <span data-autorefs-optional=ok>ok</span>',
+            output='<p>foo <a class="autorefs autorefs-internal" href="ok.html#ok">ok</a></p>',
+        )
 
 
 def test_custom_optional_reference() -> None:
     """Check that optional HTML-based references are expanded and never reported missing."""
-    url_map = {"ok": "ok.html#ok"}
-    source = '<span data-autorefs-optional="bar">foo</span> <span data-autorefs-optional=ok>ok</span>'
-    output, unmapped = fix_refs(source, url_map.__getitem__)
-    assert output == 'foo <a class="autorefs autorefs-internal" href="ok.html#ok">ok</a>'
-    assert unmapped == []
-
-
-def test_custom_optional_hover_reference() -> None:
-    """Check that optional-hover HTML-based references are expanded and never reported missing."""
-    url_map = {"ok": "ok.html#ok"}
-    source = '<span data-autorefs-optional-hover="bar">foo</span> <span data-autorefs-optional-hover=ok>ok</span>'
-    output, unmapped = fix_refs(source, url_map.__getitem__)
-    assert (
-        output
-        == '<span title="bar">foo</span> <a class="autorefs autorefs-internal" title="ok" href="ok.html#ok">ok</a>'
+    run_references_test(
+        url_map={"ok": "ok.html#ok"},
+        source='<autoref optional identifier="foo">bar</autoref> <autoref optional identifier="ok">ok</autoref>',
+        output='<p><span title="foo">bar</span> <a class="autorefs autorefs-internal" href="ok.html#ok">ok</a></p>',
     )
-    assert unmapped == []
+
+
+# YORE: Bump 2: Remove block.
+def test_legacy_custom_optional_hover_reference() -> None:
+    """Check that optional-hover HTML-based references are expanded and never reported missing."""
+    with pytest.warns(DeprecationWarning, match="`span` elements are deprecated"):
+        run_references_test(
+            url_map={"ok": "ok.html#ok"},
+            source='<span data-autorefs-optional-hover="bar">foo</span> <span data-autorefs-optional-hover=ok>ok</span>',
+            output='<p><span title="bar">foo</span> <a class="autorefs autorefs-internal" title="ok" href="ok.html#ok">ok</a></p>',
+        )
+
+
+# YORE: Bump 2: Remove block.
+def test_legacy_external_references() -> None:
+    """Check that external references are marked as such."""
+    with pytest.warns(DeprecationWarning, match="`span` elements are deprecated"):
+        run_references_test(
+            url_map={"example": "https://example.com/#example"},
+            source='<span data-autorefs-optional="example">example</span>',
+            output='<p><a class="autorefs autorefs-external" href="https://example.com/#example">example</a></p>',
+        )
 
 
 def test_external_references() -> None:
     """Check that external references are marked as such."""
-    url_map = {"example": "https://example.com"}
-    source = '<span data-autorefs-optional="example">example</span>'
-    output, unmapped = fix_refs(source, url_map.__getitem__)
-    assert output == '<a class="autorefs autorefs-external" href="https://example.com">example</a>'
-    assert unmapped == []
+    run_references_test(
+        url_map={"example": "https://example.com/#example"},
+        source='<autoref optional identifier="example">example</autoref>',
+        output='<p><a class="autorefs autorefs-external" href="https://example.com/#example">example</a></p>',
+    )
 
 
 def test_register_markdown_anchors() -> None:
     """Check that Markdown anchors are registered when enabled."""
     plugin = AutorefsPlugin()
     md = markdown.Markdown(extensions=["attr_list", "toc", AutorefsExtension(plugin)])
-    plugin.current_page = "page"
+    plugin.current_page = create_page("page")
     md.convert(
         dedent(
             """
@@ -286,23 +333,29 @@ def test_register_markdown_anchors() -> None:
             [](){#alias9}
             ## Heading more2 {#heading-custom2}
 
+            [](){#aliasSame}
+            ## Same heading 1
+            [](){#aliasSame}
+            ## Same heading 2
+
             [](){#alias10}
             """,
         ),
     )
-    assert plugin._url_map == {
-        "foo": "page#heading-foo",
-        "bar": "page#bar",
-        "alias1": "page#heading-bar",
-        "alias2": "page#heading-bar",
-        "alias3": "page#alias3",
-        "alias4": "page#heading-baz",
-        "alias5": "page#alias5",
-        "alias6": "page#alias6",
-        "alias7": "page#alias7",
-        "alias8": "page#alias8",
-        "alias9": "page#heading-custom2",
-        "alias10": "page#alias10",
+    assert plugin._primary_url_map == {
+        "foo": ["page#heading-foo"],
+        "bar": ["page#bar"],
+        "alias1": ["page#heading-bar"],
+        "alias2": ["page#heading-bar"],
+        "alias3": ["page#alias3"],
+        "alias4": ["page#heading-baz"],
+        "alias5": ["page#alias5"],
+        "alias6": ["page#alias6"],
+        "alias7": ["page#alias7"],
+        "alias8": ["page#alias8"],
+        "alias9": ["page#heading-custom2"],
+        "alias10": ["page#alias10"],
+        "aliasSame": ["page#same-heading-1", "page#same-heading-2"],
     }
 
 
@@ -310,7 +363,7 @@ def test_register_markdown_anchors_with_admonition() -> None:
     """Check that Markdown anchors are registered inside a nested admonition element."""
     plugin = AutorefsPlugin()
     md = markdown.Markdown(extensions=["attr_list", "toc", "admonition", AutorefsExtension(plugin)])
-    plugin.current_page = "page"
+    plugin.current_page = create_page("page")
     md.convert(
         dedent(
             """
@@ -326,16 +379,125 @@ def test_register_markdown_anchors_with_admonition() -> None:
             """,
         ),
     )
-    assert plugin._url_map == {
-        "alias1": "page#alias1",
-        "alias2": "page#heading-bar",
-        "alias3": "page#alias3",
+    assert plugin._primary_url_map == {
+        "alias1": ["page#alias1"],
+        "alias2": ["page#heading-bar"],
+        "alias3": ["page#alias3"],
     }
+
+
+# YORE: Bump 2: Remove block.
+def test_legacy_keep_data_attributes() -> None:
+    """Keep HTML data attributes from autorefs spans."""
+    with pytest.warns(DeprecationWarning, match="`span` elements are deprecated"):
+        run_references_test(
+            url_map={"example": "https://e.com/#example"},
+            source='<span data-autorefs-optional="example" class="hi ho" data-foo data-bar="0">e</span>',
+            output='<p><a class="autorefs autorefs-external hi ho" href="https://e.com/#example" data-foo data-bar="0">e</a></p>',
+        )
 
 
 def test_keep_data_attributes() -> None:
     """Keep HTML data attributes from autorefs spans."""
-    url_map = {"example": "https://e.com"}
-    source = '<span data-autorefs-optional="example" class="hi ho" data-foo data-bar="0">e</span>'
-    output, _ = fix_refs(source, url_map.__getitem__)
-    assert output == '<a class="autorefs autorefs-external hi ho" href="https://e.com" data-foo data-bar="0">e</a>'
+    run_references_test(
+        url_map={"example": "https://e.com#a"},
+        source='<autoref optional identifier="example" class="hi ho" data-foo data-bar="0">example</autoref>',
+        output='<p><a class="autorefs autorefs-external hi ho" href="https://e.com#a" data-foo data-bar="0">example</a></p>',
+    )
+
+
+@pytest.mark.parametrize(
+    ("markdown_ref", "exact_expected"),
+    [
+        ("[Foo][]", False),
+        ("[\\`Foo][]", False),
+        ("[\\`\\`Foo][]", False),
+        ("[\\`\\`Foo\\`][]", False),
+        ("[Foo\\`][]", False),
+        ("[Foo\\`\\`][]", False),
+        ("[\\`Foo\\`\\`][]", False),
+        ("[`Foo` `Bar`][]", False),
+        ("[Foo][Foo]", True),
+        ("[`Foo`][]", True),
+        ("[`Foo``Bar`][]", True),
+        ("[`Foo```Bar`][]", True),
+        ("[``Foo```Bar``][]", True),
+        ("[``Foo`Bar``][]", True),
+        ("[```Foo``Bar```][]", True),
+    ],
+)
+def test_mark_identifiers_as_exact(markdown_ref: str, exact_expected: bool) -> None:
+    """Mark code and explicit identifiers as exact (no `slug` attribute in autoref elements)."""
+    plugin = AutorefsPlugin()
+    md = markdown.Markdown(extensions=["attr_list", "toc", AutorefsExtension(plugin)])
+    plugin.current_page = create_page("page")
+    output = md.convert(markdown_ref)
+    if exact_expected:
+        assert "slug=" not in output
+    else:
+        assert "slug=" in output
+
+
+def test_slugified_identifier_fallback() -> None:
+    """Fallback to the slugified identifier when no URL is found."""
+    run_references_test(
+        url_map={"hello-world": "https://e.com#a"},
+        source='<autoref identifier="Hello World" slug="hello-world">Hello World</autoref>',
+        output='<p><a class="autorefs autorefs-external" href="https://e.com#a">Hello World</a></p>',
+    )
+    run_references_test(
+        url_map={"foo-bar": "https://e.com#a"},
+        source="[*Foo*-bar][]",
+        output='<p><a class="autorefs autorefs-external" href="https://e.com#a"><em>Foo</em>-bar</a></p>',
+    )
+    run_references_test(
+        url_map={"foo-bar": "https://e.com#a"},
+        source="[`Foo`-bar][]",
+        output='<p><a class="autorefs autorefs-external" href="https://e.com#a"><code>Foo</code>-bar</a></p>',
+    )
+
+
+def test_no_fallback_for_exact_identifiers() -> None:
+    """Do not fallback to the slugified identifier for exact identifiers."""
+    run_references_test(
+        url_map={"hello-world": "https://e.com"},
+        source='<autoref identifier="Hello World"><code>Hello World</code></autoref>',
+        output="<p>[<code>Hello World</code>][]</p>",
+        unmapped=[("Hello World", None)],
+    )
+
+    run_references_test(
+        url_map={"hello-world": "https://e.com"},
+        source='<autoref identifier="Hello World">Hello World</autoref>',
+        output="<p>[Hello World][]</p>",
+        unmapped=[("Hello World", None)],
+    )
+
+
+def test_no_fallback_for_provided_identifiers() -> None:
+    """Do not slugify provided identifiers."""
+    run_references_test(
+        url_map={"hello-world": "foo.html#hello-world"},
+        source="[Hello][Hello world]",
+        output="<p>[Hello][Hello world]</p>",
+        unmapped=[("Hello world", None)],
+    )
+
+
+def test_title_use_identifier() -> None:
+    """Check that the identifier is used for the title."""
+    run_references_test(
+        url_map={"fully.qualified.name": "ok.html#fully.qualified.name"},
+        source='<autoref optional identifier="fully.qualified.name">name</autoref>',
+        output='<p><a class="autorefs autorefs-internal" title="fully.qualified.name" href="ok.html#fully.qualified.name">name</a></p>',
+    )
+
+
+def test_title_append_identifier() -> None:
+    """Check that the identifier is appended to the title."""
+    run_references_test(
+        url_map={"fully.qualified.name": "ok.html#fully.qualified.name"},
+        title_map={"fully.qualified.name": "Qualified Name"},
+        source='<autoref optional identifier="fully.qualified.name">name</autoref>',
+        output='<p><a class="autorefs autorefs-internal" title="Qualified Name (fully.qualified.name)" href="ok.html#fully.qualified.name">name</a></p>',
+    )

@@ -5,12 +5,12 @@ Upstream-Contact: Oleh Prypin <oleh@pryp.in>
 Source: https://github.com/mkdocstrings/autorefs
 
 Files: *
-Copyright: 2019-2024, Oleh Prypin <oleh@pryp.in>
- 2019-2024, Timothée Mazzucotelli <dev@pawamoy.fr>
+Copyright: 2019-2025, Oleh Prypin <oleh@pryp.in>
+ 2019-2025, Timothée Mazzucotelli <dev@pawamoy.fr>
 License: ISC
 
 Files: debian/*
-Copyright: 2022-2024, Carsten Schoenert <c.schoenert@t-online.de>
+Copyright: 2022-2025, Carsten Schoenert <c.schoenert@t-online.de>
 License: ISC
 
 License: ISC
